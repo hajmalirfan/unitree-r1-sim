@@ -11,22 +11,37 @@ import config
 
 
 locker = threading.Lock()
+sim_reset_flag = threading.Event()
 
 mj_model = mujoco.MjModel.from_xml_path(config.ROBOT_SCENE)
 mj_data = mujoco.MjData(mj_model)
 
-
+elastic_band = None
+band_attached_link = 0
 if config.ENABLE_ELASTIC_BAND:
     elastic_band = ElasticBand()
-    if config.ROBOT == "h1" or config.ROBOT == "g1":
-        band_attached_link = mj_model.body("torso_link").id
-    else:
-        band_attached_link = mj_model.body("base_link").id
-    viewer = mujoco.viewer.launch_passive(
-        mj_model, mj_data, key_callback=elastic_band.MujuocoKeyCallback
-    )
-else:
-    viewer = mujoco.viewer.launch_passive(mj_model, mj_data)
+    band_attached_link = None
+    for body_name in ("torso_link", "pelvis", "base_link", "trunk", "base"):
+        try:
+            band_attached_link = mj_model.body(body_name).id
+            break
+        except Exception:
+            continue
+    if band_attached_link is None:
+        band_attached_link = 0
+
+
+def key_callback(key):
+    glfw = mujoco.glfw.glfw
+    if key in (glfw.KEY_BACKSPACE, glfw.KEY_R):
+        sim_reset_flag.set()
+    if elastic_band is not None:
+        elastic_band.MujuocoKeyCallback(key)
+
+
+viewer = mujoco.viewer.launch_passive(
+    mj_model, mj_data, key_callback=key_callback
+)
 
 mj_model.opt.timestep = config.SIMULATE_DT
 num_motor_ = mj_model.nu
@@ -49,16 +64,22 @@ def SimulationThread():
     while viewer.is_running():
         step_start = time.perf_counter()
 
-        locker.acquire()
+        with viewer.lock():
+            if sim_reset_flag.is_set() or unitree.reset_requested:
+                sim_reset_flag.clear()
+                unitree.reset_requested = False
+                unitree.has_active_cmd = False
+                mujoco.mj_resetData(mj_model, mj_data)
+                mujoco.mj_forward(mj_model, mj_data)
 
-        if config.ENABLE_ELASTIC_BAND:
-            if elastic_band.enable:
-                mj_data.xfrc_applied[band_attached_link, :3] = elastic_band.Advance(
-                    mj_data.qpos[:3], mj_data.qvel[:3]
-                )
-        mujoco.mj_step(mj_model, mj_data)
+            if config.ENABLE_ELASTIC_BAND and elastic_band is not None:
+                if elastic_band.enable:
+                    mj_data.xfrc_applied[band_attached_link, :3] = elastic_band.Advance(
+                        mj_data.qpos[:3], mj_data.qvel[:3]
+                    )
 
-        locker.release()
+            unitree.ApplyIdleStandHold()
+            mujoco.mj_step(mj_model, mj_data)
 
         time_until_next_step = mj_model.opt.timestep - (
             time.perf_counter() - step_start
@@ -67,17 +88,12 @@ def SimulationThread():
             time.sleep(time_until_next_step)
 
 
-def PhysicsViewerThread():
-    while viewer.is_running():
-        locker.acquire()
-        viewer.sync()
-        locker.release()
-        time.sleep(config.VIEWER_DT)
-
-
 if __name__ == "__main__":
-    viewer_thread = Thread(target=PhysicsViewerThread)
-    sim_thread = Thread(target=SimulationThread)
-
-    viewer_thread.start()
+    sim_thread = Thread(target=SimulationThread, daemon=True)
     sim_thread.start()
+
+    # Keep MuJoCo viewer.sync() on the main thread for reliable Windows OpenGL rendering
+    while viewer.is_running():
+        with viewer.lock():
+            viewer.sync()
+        time.sleep(config.VIEWER_DT)

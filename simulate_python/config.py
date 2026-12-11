@@ -1,9 +1,12 @@
-ROBOT = "go2" # Robot name, "go2", "b2", "b2w", "h1", "go2w", "g1" 
+import sys
+
+ROBOT = "r1" # Robot name: go2, b2, b2w, h1, go2w, g1, h1_2, h2, as2, r1
 ROBOT_SCENE = "../unitree_robots/" + ROBOT + "/scene.xml" # Robot scene
 DOMAIN_ID = 1 # Domain id
-INTERFACE = "lo" # Interface 
+# Linux uses the loopback device "lo"; Windows auto-determines the interface.
+INTERFACE = "lo" if sys.platform.startswith("linux") else None # Interface 
 
-USE_JOYSTICK = 1 # Simulate Unitree WirelessController using a gamepad
+USE_JOYSTICK = 0 # Simulate Unitree WirelessController using a gamepad (set 1 if connected)
 JOYSTICK_TYPE = "xbox" # support "xbox" and "switch" gamepad layout
 JOYSTICK_DEVICE = 0 # Joystick number
 

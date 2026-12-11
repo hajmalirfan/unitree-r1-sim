@@ -1,3 +1,4 @@
+import math
 import mujoco
 import numpy as np
 import pygame
@@ -13,14 +14,18 @@ from unitree_sdk2py.idl.default import unitree_go_msg_dds__WirelessController_
 from unitree_sdk2py.utils.thread import RecurrentThread
 
 import config
-if config.ROBOT=="g1":
-    from unitree_sdk2py.idl.unitree_hg.msg.dds_ import LowCmd_
-    from unitree_sdk2py.idl.unitree_hg.msg.dds_ import LowState_
-    from unitree_sdk2py.idl.default import unitree_hg_msg_dds__LowState_ as LowState_default
-else:
-    from unitree_sdk2py.idl.unitree_go.msg.dds_ import LowCmd_
-    from unitree_sdk2py.idl.unitree_go.msg.dds_ import LowState_
-    from unitree_sdk2py.idl.default import unitree_go_msg_dds__LowState_ as LowState_default
+
+from unitree_sdk2py.idl.unitree_go.msg.dds_ import LowCmd_ as LowCmd_go_
+from unitree_sdk2py.idl.unitree_go.msg.dds_ import LowState_ as LowState_go_
+from unitree_sdk2py.idl.default import unitree_go_msg_dds__LowState_ as LowState_default_go_
+from unitree_sdk2py.idl.unitree_hg.msg.dds_ import LowCmd_ as LowCmd_hg_
+from unitree_sdk2py.idl.unitree_hg.msg.dds_ import LowState_ as LowState_hg_
+from unitree_sdk2py.idl.default import unitree_hg_msg_dds__LowState_ as LowState_default_hg_
+
+# Defaults for type annotations; the actual IDL is chosen per model in __init__.
+LowCmd_ = LowCmd_go_
+LowState_ = LowState_go_
+LowState_default = LowState_default_go_
 
 TOPIC_LOWCMD = "rt/lowcmd"
 TOPIC_LOWSTATE = "rt/lowstate"
@@ -42,9 +47,20 @@ class UnitreeSdk2Bridge:
         self.have_imu = False
         self.have_frame_sensor = False
         self.dt = self.mj_model.opt.timestep
-        self.idl_type = (self.num_motor > NUM_MOTOR_IDL_GO) # 0: unitree_go, 1: unitree_hg
+        # Auto-select IDL like the C++ sim: unitree_hg for as2 or >20 actuators.
+        self.idl_type = int(config.ROBOT == "as2" or self.num_motor > NUM_MOTOR_IDL_GO) # 0: unitree_go, 1: unitree_hg
+        if self.idl_type == 1:
+            self.LowCmd_ = LowCmd_hg_
+            self.LowState_ = LowState_hg_
+            self.LowState_default = LowState_default_hg_
+        else:
+            self.LowCmd_ = LowCmd_go_
+            self.LowState_ = LowState_go_
+            self.LowState_default = LowState_default_go_
 
         self.joystick = None
+        self.has_active_cmd = False
+        self.reset_requested = False
 
         # Check sensor
         for i in range(self.dim_motor_sensor, self.mj_model.nsensor):
@@ -57,8 +73,8 @@ class UnitreeSdk2Bridge:
                 self.have_frame_sensor_ = True
 
         # Unitree sdk2 message
-        self.low_state = LowState_default()
-        self.low_state_puber = ChannelPublisher(TOPIC_LOWSTATE, LowState_)
+        self.low_state = self.LowState_default()
+        self.low_state_puber = ChannelPublisher(TOPIC_LOWSTATE, self.LowState_)
         self.low_state_puber.Init()
         self.lowStateThread = RecurrentThread(
             interval=self.dt, target=self.PublishLowState, name="sim_lowstate"
@@ -85,7 +101,7 @@ class UnitreeSdk2Bridge:
         )
         self.WirelessControllerThread.Start()
 
-        self.low_cmd_suber = ChannelSubscriber(TOPIC_LOWCMD, LowCmd_)
+        self.low_cmd_suber = ChannelSubscriber(TOPIC_LOWCMD, self.LowCmd_)
         self.low_cmd_suber.Init(self.LowCmdHandler, 10)
 
         # joystick
@@ -110,17 +126,73 @@ class UnitreeSdk2Bridge:
 
     def LowCmdHandler(self, msg: LowCmd_):
         if self.mj_data != None:
+            if self.idl_type == 1 and len(msg.reserve) > 0 and msg.reserve[0] == 0x525354:
+                self.reset_requested = True
+                self.has_active_cmd = False
+                return
+
+            active = False
             for i in range(self.num_motor):
+                mc = msg.motor_cmd[i]
+                if mc.kp != 0.0 or mc.tau != 0.0:
+                    active = True
                 self.mj_data.ctrl[i] = (
-                    msg.motor_cmd[i].tau
-                    + msg.motor_cmd[i].kp
-                    * (msg.motor_cmd[i].q - self.mj_data.sensordata[i])
-                    + msg.motor_cmd[i].kd
-                    * (
-                        msg.motor_cmd[i].dq
-                        - self.mj_data.sensordata[i + self.num_motor]
-                    )
+                    mc.tau
+                    + mc.kp * (mc.q - self.mj_data.sensordata[i])
+                    + mc.kd * (mc.dq - self.mj_data.sensordata[i + self.num_motor])
                 )
+            if active:
+                self.has_active_cmd = True
+
+    def ApplyIdleStandHold(self):
+        """Keep R1 gently standing upright before an active controller connects."""
+        if self.mj_data is None or self.has_active_cmd or config.ROBOT != "r1":
+            return
+        if self.num_motor < 29 or not getattr(self, "have_frame_sensor_", False):
+            return
+
+        w, x, y, z = self.mj_data.sensordata[self.dim_motor_sensor : self.dim_motor_sensor + 4]
+        roll = math.atan2(2.0 * (w * x + y * z), 1.0 - 2.0 * (x * x + y * y))
+        pitch = math.asin(max(-1.0, min(1.0, 2.0 * (w * y - z * x))))
+        wx = self.mj_data.sensordata[self.dim_motor_sensor + 4]
+        wy = self.mj_data.sensordata[self.dim_motor_sensor + 5]
+
+        # Only hold upright if robot hasn't already fallen flat
+        if abs(roll) > 0.45 or abs(pitch) > 0.45:
+            return
+
+        q_des = np.zeros(self.num_motor, dtype=float)
+        q_des[1], q_des[5] = 0.06, -0.06
+        q_des[7], q_des[11] = -0.06, 0.06
+        q_des[16], q_des[23] = 0.24, -0.24
+        q_des[18], q_des[25] = 0.85, 0.85
+
+        p_corr = max(-0.25, min(0.25, 0.55 * pitch + 0.08 * wy))
+        r_corr = max(-0.16, min(0.16, 0.45 * roll + 0.06 * wx))
+        q_des[4] += p_corr
+        q_des[10] += p_corr
+        q_des[5] -= r_corr
+        q_des[11] -= r_corr
+
+        kp = (
+            220, 220, 180, 220, 120, 120,
+            220, 220, 180, 220, 120, 120,
+            200, 150, 0,
+            45, 45, 35, 35, 20, 0, 0,
+            45, 45, 35, 35, 20, 0, 0,
+        )
+        kd = (
+            6, 6, 4, 6, 5, 5,
+            6, 6, 4, 6, 5, 5,
+            6, 4, 0,
+            2, 2, 1.5, 1.5, 0.8, 0, 0,
+            2, 2, 1.5, 1.5, 0.8, 0, 0,
+        )
+        for i in range(29):
+            self.mj_data.ctrl[i] = (
+                kp[i] * (q_des[i] - self.mj_data.sensordata[i])
+                - kd[i] * self.mj_data.sensordata[i + self.num_motor]
+            )
 
     def PublishLowState(self):
         if self.mj_data != None:
